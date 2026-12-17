@@ -37,10 +37,37 @@ Differences from the official run that remain, by design:
 - The official dataset gives absolute timestamps in float64; the port carries ages in
   float32 (MPS has no float64). Same values reach the network (memory ages: difference 0).
 
-Not yet checked: the data side (nuScenes images, resize / crop, camera matrices). The port
-equals the official model; reproducing the published mAP also needs the official input
-pipeline, checked on nuScenes next.
+See the next section for the data side, checked on nuScenes mini.
 
 Problems met while building the reference: mmdet3d 1.0.0rc6 pins numba 0.53, whose llvmlite
 has no Apple-silicon build (numba 0.58.1 used); later installs silently upgraded torch, which
 broke mmcv's compiled ops (fixed by constraints.txt); flash-attn is CUDA only (stand-in).
+
+## nuScenes v1.0-mini val: the port reproduces the official model (2026-12-17)
+
+81 keyframes, 2 scenes (scene-0103, scene-0916). Both runs scored by the official evaluator
+(nuscenes-devkit in .venv-reference, detection_cvpr_2019), fp32 attention on both sides.
+
+| run | device | image resize | mAP | NDS | car | truck | bus | ped | moto | bicycle | cone |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| official (scripts/reference/run_official_nuscenes.py) | CPU | PIL | 0.4473 | 0.4837 | 0.725 | 0.804 | 0.661 | 0.612 | 0.532 | 0.369 | 0.770 |
+| port, `--set detector.image.resize=pil` | MPS | PIL | **0.4473** | **0.4837** | 0.7255 | 0.8039 | 0.6606 | 0.6118 | 0.5325 | 0.3691 | 0.7696 |
+| port, default | MPS | GPU bicubic | 0.4432 | 0.4819 | 0.7221 | 0.8018 | 0.6454 | 0.6143 | 0.5106 | 0.3621 | 0.7758 |
+
+Inputs, port vs official, over all 81 frames (scripts/run_nuscenes.py, input_check.yaml):
+- camera matrices (lidar2img, with each camera's own ego pose): max relative difference 7.5e-8;
+- JPEG decoding: torchvision and OpenCV give identical pixels;
+- resize: PyTorch's antialiased bicubic differs from PIL's by +-1 grey level on 13.5% of
+  pixels (PIL uses fixed-point integer arithmetic). That is the whole input difference, and
+  it costs 0.004 mAP here (bus and motorcycle, few objects: 41 and 259 boxes). With PIL the
+  inputs are equal to 1.4e-5 and every metric is equal.
+
+Not comparable with the paper's val mAP 0.4489: mini val has no trailer, construction
+vehicle or barrier (0 boxes), which the evaluator still averages in with AP 0; the mean
+over the 7 classes present is 0.639. Reproducing 0.4489 needs the full val split (6019
+samples, trainval download, too large for this machine's disk). What is shown: the model
+equals the official one tensor by tensor, and on real data it gives the official metrics.
+
+Still open: the published run used flash-attn's fp16 cross-attention (CUDA); both runs here
+are fp32. Default image.resize is `gpu` (the deployment path, all on the GPU);
+`pil` is the exact-reproduction path.
