@@ -9,6 +9,7 @@ dist/
 # --- Environments ---
 .venv/
 .venv.nosync/
+.venv-reference/
 .env
 .env.*
 !.env.example

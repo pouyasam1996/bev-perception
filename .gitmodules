@@ -1,0 +1,7 @@
+[submodule "thirdparty/StreamPETR"]
+	path = thirdparty/StreamPETR
+	url = https://github.com/exiawsh/StreamPETR.git
+	ignore = untracked
+[submodule "thirdparty/mmdetection3d"]
+	path = thirdparty/mmdetection3d
+	url = https://github.com/open-mmlab/mmdetection3d.git

@@ -29,6 +29,8 @@ dev = [
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
+# official code, kept as it is upstream (reference only)
+extend-exclude = ["thirdparty"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "W", "SIM", "NPY", "UP", "RUF"]
