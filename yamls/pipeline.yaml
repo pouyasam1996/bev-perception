@@ -1,0 +1,7 @@
+# Threads -> base/config/pipeline.py (cfg.pipeline).
+
+stop_poll_s: 0.1           # a thread waiting on a full or empty queue checks for a stop this often
+frame_queue_size: 4        # decoded multi-camera frames (CPU, uint8) waiting for the GPU;
+                           # bounds memory: 6 cameras x 1920x1080x3 = 37 MB per frame
+gpu_queue_size: 2          # preprocessed frames (GPU tensors) waiting for the detector: 2 lets
+                           # frame t+1 be prepared while frame t runs, without filling the GPU
