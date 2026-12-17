@@ -2,6 +2,7 @@
 
   yamls/main.yaml             data       run.py (which dataset)
   yamls/pipeline.yaml         pipeline   pipeline.py
+  yamls/detector.yaml         detector   detector.py
   yamls/datasets/<name>.yaml  dataset    dataset.py (facts, never tuned)
 
 Section name = YAML file name, so `cfg.pipeline.gpu_queue_size` is `gpu_queue_size:` in
@@ -29,7 +30,7 @@ from bev_perception.base.config.run import RunConfig
 # src/bev_perception/base/config/loader.py -> repository root
 CONFIG_DIR = Path(__file__).resolve().parents[4] / "yamls"
 # sections with their own file, yamls/<name>.yaml
-SECTIONS = ("pipeline",)
+SECTIONS = ("pipeline", "detector")
 
 
 def load_config(overrides: list[str] | None = None) -> RunConfig:

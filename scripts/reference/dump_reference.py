@@ -215,12 +215,14 @@ def main():
         out[p + "boxes"] = result["boxes_3d"].tensor.numpy()
         out[p + "scores"] = result["scores_3d"].numpy()
         out[p + "labels"] = result["labels_3d"].numpy()
-        # memory after this frame, as the head keeps it (world frame, absolute times)
-        out[p + "memory_embedding"] = head.memory_embedding.numpy()
-        out[p + "memory_reference_point"] = head.memory_reference_point.numpy()
-        out[p + "memory_timestamp"] = head.memory_timestamp.numpy()
-        out[p + "memory_egopose"] = head.memory_egopose.numpy()
-        out[p + "memory_velo"] = head.memory_velo.numpy()
+        # memory after this frame, as the head keeps it (world frame, absolute times).
+        # Copies: the next frame changes memory_timestamp in place (+=), which would also
+        # change an array that shares its storage.
+        out[p + "memory_embedding"] = head.memory_embedding.clone().numpy()
+        out[p + "memory_reference_point"] = head.memory_reference_point.clone().numpy()
+        out[p + "memory_timestamp"] = head.memory_timestamp.clone().numpy()
+        out[p + "memory_egopose"] = head.memory_egopose.clone().numpy()
+        out[p + "memory_velo"] = head.memory_velo.clone().numpy()
         print(
             "frame {} {}: {} boxes, top score {:.3f}".format(
                 k, scene, len(result["scores_3d"]), float(result["scores_3d"].max())
