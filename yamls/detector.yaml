@@ -28,6 +28,9 @@ image:
   width: 704
   mean: [123.675, 116.28, 103.53]   # RGB
   std: [58.395, 57.12, 57.375]
+  resize: gpu              # gpu: bicubic + antialias on the GPU; differs from PIL by +-1 grey
+                           # level on ~13% of pixels. pil: PIL on the CPU decode threads,
+                           # byte-identical to the official pipeline (docs/findings.md)
 
 decode:
   max_boxes: 300

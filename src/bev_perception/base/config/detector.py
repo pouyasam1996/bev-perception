@@ -40,6 +40,11 @@ class ImageConfig:
     width: int
     mean: list[float]  # RGB, 0-255 scale, subtracted ...
     std: list[float]  # ... then divided by
+    resize: str  # "gpu": antialiased bicubic on the GPU; "pil": PIL on the CPU, as the official
+
+    def __post_init__(self):
+        if self.resize not in ("gpu", "pil"):
+            raise ValueError('detector.image.resize must be "gpu" or "pil"')
 
 
 @dataclass

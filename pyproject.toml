@@ -31,6 +31,8 @@ line-length = 100
 src = ["src", "tests"]
 # official code, kept as it is upstream (reference only)
 extend-exclude = ["thirdparty"]
+# run by .venv-reference (Python 3.8): keep their syntax 3.8-compatible
+per-file-target-version = { "scripts/reference/**" = "py38" }
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "W", "SIM", "NPY", "UP", "RUF"]
