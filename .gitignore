@@ -1,0 +1,60 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.so
+build/
+dist/
+*.egg-info/
+
+# --- Environments ---
+.venv/
+.venv.nosync/
+.env
+.env.*
+!.env.example
+
+# --- Tool caches ---
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# --- Data (never in git) ---
+data/
+/data
+# Vehicle logs are held-out validation data under NDA: never committed, deleted after review
+*.mp4
+*.mkv
+*.h264
+*.h265
+*.mcap
+*.bag
+*.db3
+
+# --- Run outputs ---
+outputs/
+multirun/
+wandb/
+runs/
+
+# --- Model files ---
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.engine
+*.plan
+
+# --- Reconstruction outputs ---
+*.ply
+
+# --- Documents (local notes, Word lock files ~$*.docx included) ---
+*.docx
+
+# --- OS and editors ---
+.DS_Store
+.idea/
+.vscode/

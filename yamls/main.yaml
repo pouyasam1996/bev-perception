@@ -1,0 +1,13 @@
+# Main settings file: which dataset to run on. Every other section has its own file, named
+# like the section, read into its dataclass in src/bev_perception/base/config/:
+#
+#   yamls/main.yaml               data       base/config/run.py  (this file)
+#   yamls/pipeline.yaml           pipeline   base/config/pipeline.py
+#   yamls/datasets/<name>.yaml    dataset    base/config/dataset.py  (facts, never tuned)
+#
+# Change single values from the command line: --set section.key=value, e.g.
+#   --set data.dataset=birmingham pipeline.gpu_queue_size=1
+# Rule: a new setting goes into its YAML file AND its base/config/<section>.py.
+
+data:
+  dataset: nuscenes_mini   # yamls/datasets/<name>.yaml
