@@ -23,6 +23,17 @@ import numpy as np
 LEVEL = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
 
 
+def _resized_k(k: np.ndarray, sx: float, sy: float) -> np.ndarray:
+    """K of an image resized by (sx, sy). Scaling maps pixel centres, u' = s (u + 0.5) - 0.5,
+    so f' = s f and c' = s (c + 0.5) - 0.5."""
+    k = k.copy()
+    k[0, 1] *= sx  # skew, fx alpha: scales with u
+    for axis, scale in ((0, sx), (1, sy)):
+        k[axis, axis] *= scale
+        k[axis, 2] = scale * (k[axis, 2] + 0.5) - 0.5
+    return k
+
+
 @dataclass(frozen=True)
 class FisheyeCamera:
     """A real camera with the OpenCV fisheye (Kannala-Brandt) model."""
@@ -36,15 +47,40 @@ class FisheyeCamera:
 
     def resized(self, width: int, height: int) -> "FisheyeCamera":
         """Goal: the same camera for its image resized to (width, height), e.g. to shrink a 4K
-        image before resampling so the lookup does not alias. Scaling maps pixel centres,
-        u' = s (u + 0.5) - 0.5, so f' = s f and c' = s (c + 0.5) - 0.5; the distortion
-        coefficients act on angles and do not change."""
-        k = self.k.copy()
-        k[0, 1] *= width / self.width  # skew, fx alpha: scales with u
-        for axis, scale in ((0, width / self.width), (1, height / self.height)):
-            k[axis, axis] *= scale
-            k[axis, 2] = scale * (k[axis, 2] + 0.5) - 0.5
+        image before resampling so the lookup does not alias. The distortion coefficients act
+        on angles and do not change."""
+        k = _resized_k(self.k, width / self.width, height / self.height)
         return FisheyeCamera(self.name, k, self.d, width, height, self.camera_to_ego)
+
+    def project(self, points: np.ndarray) -> tuple:
+        """(..., 3) camera-frame points -> (..., 2) px and (...,) angle off the axis, rad."""
+        return kannala_brandt(points, self.k, self.d)
+
+
+@dataclass(frozen=True)
+class PinholeCamera:
+    """A real camera without distortion (nuScenes' cameras), as a source for virtual cameras."""
+
+    name: str
+    k: np.ndarray  # (3, 3) px
+    width: int  # px
+    height: int
+    camera_to_ego: np.ndarray  # (4, 4) T_ego<-cam, m
+
+    def resized(self, width: int, height: int) -> "PinholeCamera":
+        k = _resized_k(self.k, width / self.width, height / self.height)
+        return PinholeCamera(self.name, k, width, height, self.camera_to_ego)
+
+    def project(self, points: np.ndarray) -> tuple:
+        """(..., 3) camera-frame points -> (..., 2) px and (...,) angle off the axis, rad.
+        Points at or behind the image plane (angle >= 90 deg) get meaningless pixels: the
+        caller rejects them with max_theta_deg < 90."""
+        z = np.maximum(points[..., 2:3], 1e-9)
+        pixels = (points / z) @ self.k.T
+        return pixels[..., :2], np.arctan2(np.hypot(points[..., 0], points[..., 1]), points[..., 2])
+
+
+SourceCamera = FisheyeCamera | PinholeCamera
 
 
 @dataclass(frozen=True)
@@ -93,7 +129,7 @@ def kannala_brandt(points: np.ndarray, k: np.ndarray, d: np.ndarray) -> tuple:
 
 
 def virtual_camera(
-    name: str, k: np.ndarray, width: int, height: int, rotation: np.ndarray, source: FisheyeCamera
+    name: str, k: np.ndarray, width: int, height: int, rotation: np.ndarray, source: SourceCamera
 ) -> VirtualCamera:
     """Goal: a virtual camera with intrinsics k, image (width, height) and rotation T_ego<-cam
     (3, 3), placed at the source camera's centre."""
@@ -103,18 +139,18 @@ def virtual_camera(
     return VirtualCamera(name, np.asarray(k, float), width, height, camera_to_ego, source.name)
 
 
-def _source_pixels(virtual: VirtualCamera, source: FisheyeCamera) -> tuple:
+def _source_pixels(virtual: VirtualCamera, source: SourceCamera) -> tuple:
     """(H, W, 2) source pixel and (H, W) off-axis angle of every virtual pixel centre."""
     u, v = np.meshgrid(np.arange(virtual.width, dtype=float), np.arange(virtual.height))
     pixels = np.stack([u, v, np.ones_like(u)], axis=-1)
     rays = pixels @ np.linalg.inv(virtual.k).T  # virtual camera frame
     # into the source camera frame: R_src<-ego R_ego<-virtual; no translation (same centre)
     rotation = source.camera_to_ego[:3, :3].T @ virtual.camera_to_ego[:3, :3]
-    return kannala_brandt(rays @ rotation.T, source.k, source.d)
+    return source.project(rays @ rotation.T)
 
 
 def remap_grid(
-    virtual: VirtualCamera, source: FisheyeCamera, max_theta_deg: float
+    virtual: VirtualCamera, source: SourceCamera, max_theta_deg: float
 ) -> tuple[np.ndarray, np.ndarray]:
     """Goal: the lookup that makes the virtual image from the source image.
 
@@ -141,7 +177,7 @@ def remap_grid(
     return grid.astype(np.float32), valid
 
 
-def sampling_ratio(virtual: VirtualCamera, source: FisheyeCamera) -> float:
+def sampling_ratio(virtual: VirtualCamera, source: SourceCamera) -> float:
     """Goal: median distance, in source pixels, between horizontally neighbouring virtual pixels.
 
     Below 1 the virtual image is upsampled (softer than the source); well above 1 the lookup
