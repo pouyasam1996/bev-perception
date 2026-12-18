@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from bev_perception.app.eval.nuscenes_results import CLASS_RANGE_M
 from bev_perception.base.common.rotation import pose
 from bev_perception.base.schema.multi_camera_frame import MultiCameraFrame
 
@@ -32,6 +33,23 @@ SPLITS = {
         "scene-0796", "scene-1077", "scene-1094", "scene-1100",
     ),
 }  # fmt: skip
+# nuscenes-devkit's category_to_detection_name; other categories are not evaluated
+DETECTION_NAME = {
+    "movable_object.barrier": "barrier",
+    "vehicle.bicycle": "bicycle",
+    "vehicle.bus.bendy": "bus",
+    "vehicle.bus.rigid": "bus",
+    "vehicle.car": "car",
+    "vehicle.construction": "construction_vehicle",
+    "vehicle.motorcycle": "motorcycle",
+    "human.pedestrian.adult": "pedestrian",
+    "human.pedestrian.child": "pedestrian",
+    "human.pedestrian.construction_worker": "pedestrian",
+    "human.pedestrian.police_officer": "pedestrian",
+    "movable_object.trafficcone": "traffic_cone",
+    "vehicle.trailer": "trailer",
+    "vehicle.truck": "truck",
+}
 
 
 def _table(root: Path, version: str, name: str) -> dict[str, dict]:
@@ -102,3 +120,30 @@ def load_frames(root: Path, version: str, split: str) -> list[MultiCameraFrame]:
             )
         )
     return frames
+
+
+def load_ground_truth(
+    root: Path, version: str, frames: list[MultiCameraFrame]
+) -> dict[str, list[dict]]:
+    """Goal: the labelled boxes the official evaluator counts, for each frame.
+
+    Inputs: root and version as in load_frames; frames from load_frames. Output: frame token ->
+    records with translation, size (w, l, h), rotation (w x y z) and detection_name, world
+    frame, as in a results file. Kept, as in nuscenes-devkit's filter_eval_boxes: the 10
+    detection classes, inside the class's range from the ego, with at least one LiDAR or radar
+    point. Its last rule (no cycles inside a bicycle rack) is not applied."""
+    categories = _table(root, version, "category")
+    instances = _table(root, version, "instance")
+    ego_xy = {f.token: f.ego_to_world[:2, 3] for f in frames}
+    out: dict[str, list[dict]] = {f.token: [] for f in frames}
+    for row in _table(root, version, "sample_annotation").values():
+        token = row["sample_token"]
+        category = categories[instances[row["instance_token"]]["category_token"]]["name"]
+        name = DETECTION_NAME.get(category)
+        if token not in out or name is None or row["num_lidar_pts"] + row["num_radar_pts"] == 0:
+            continue
+        if np.linalg.norm(np.array(row["translation"][:2]) - ego_xy[token]) >= CLASS_RANGE_M[name]:
+            continue
+        record = {key: row[key] for key in ("translation", "size", "rotation")}
+        out[token].append({**record, "detection_name": name})
+    return out
