@@ -54,8 +54,24 @@ class DecodeConfig:
 
 
 @dataclass
+class VirtualCameraConfig:
+    """One camera slot of the rig the checkpoint was trained on, in network-input pixels
+    (image.width x image.height). Another vehicle's cameras are resampled into these views."""
+
+    name: str  # nuScenes channel of the slot
+    fx: float  # px
+    fy: float
+    cx: float
+    cy: float
+    yaw_deg: float  # optical axis turned left from ego +x
+    pitch_deg: float  # optical axis tilted up
+    roll_deg: float  # image turned about the axis (geometry/virtual_camera.py camera_rotation)
+
+
+@dataclass
 class DetectorConfig:
     checkpoint: str  # relative to BEV_DATA_ROOT
     architecture: ArchitectureConfig
     image: ImageConfig
     decode: DecodeConfig
+    virtual_cameras: list[VirtualCameraConfig]  # in the checkpoint's camera order
