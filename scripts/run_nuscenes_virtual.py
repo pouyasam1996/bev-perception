@@ -35,8 +35,8 @@ from bev_perception.detection.preprocess import (
     streampetr_resize_crop,
 )
 from bev_perception.detection.streampetr.checkpoint import load_checkpoint
-from bev_perception.detection.streampetr.memory import advance_memory
 from bev_perception.detection.streampetr.model import StreamPETR
+from bev_perception.detection.streampetr.stream import Stream
 from bev_perception.geometry.virtual_camera import (
     PinholeCamera,
     camera_rotation,
@@ -57,13 +57,14 @@ frames = load_frames(data_root() / config.dataset.path, "v1.0-mini", "mini_val")
 model = StreamPETR(config.detector).eval()
 load_checkpoint(model, data_root() / config.detector.checkpoint)
 model.to(device)
+stream = Stream(model, device)
 image = config.detector.image
 rule = streampetr_resize_crop(900, 1600, image)
 identity = ResizeCrop(1.0, (image.width, image.height), (0, 0, image.width, image.height))
 slots = {s.name: s for s in config.detector.virtual_cameras}
 print(f"slots {args.slots}, device {device} -> {run_folder}")
 
-results, memory, previous = {}, None, None
+results = {}
 with torch.no_grad():
     for k, frame in enumerate(frames):
         # every camera in the ego frame at the frame time (each placed by its own ego pose)
@@ -96,29 +97,14 @@ with torch.no_grad():
         images = prepare_images(views, identity, image, resized=True)
         _, image_to_ref, focal = camera_inputs(np.stack(ks), np.stack(poses), identity)
 
-        if k == 0 or frame.scene != frames[k - 1].scene:
-            memory = model.initial_memory(batch=1)
-        else:
-            motion = np.linalg.inv(frame.reference_to_world) @ previous.reference_to_world
-            memory = advance_memory(
-                memory=memory,
-                current_from_previous=torch.from_numpy(motion.astype(np.float32))[None].to(device),
-                elapsed_s=torch.tensor([frame.timestamp_s - previous.timestamp_s], device=device),
-                length=config.detector.architecture.memory_len,
-            )
-        out = model(
-            images=images[None],
-            image_from_ref_inv=torch.from_numpy(image_to_ref.astype(np.float32))[None].to(device),
-            focal_px=torch.from_numpy(focal.astype(np.float32))[None].to(device),
-            memory=memory,
-        )
-        memory, previous = out.memory, frame
-        det = model.detections(out)[0]
+        if k > 0 and frame.scene != frames[k - 1].scene:
+            stream.reset()
+        det = stream(images, image_to_ref, focal, frame.timestamp_s, frame.reference_to_world)
         results[frame.token] = to_submission(
             token=frame.token,
-            boxes=det.boxes.cpu().numpy(),
-            scores=det.scores.cpu().numpy(),
-            labels=det.labels.cpu().numpy(),
+            boxes=det.boxes,
+            scores=det.scores,
+            labels=det.labels,
             classes=config.detector.architecture.classes,
             reference_to_ego=frame.reference_to_ego,
             ego_to_world=frame.ego_to_world,

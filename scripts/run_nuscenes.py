@@ -32,8 +32,8 @@ from bev_perception.detection.preprocess import (
     streampetr_resize_crop,
 )
 from bev_perception.detection.streampetr.checkpoint import load_checkpoint
-from bev_perception.detection.streampetr.memory import advance_memory
 from bev_perception.detection.streampetr.model import StreamPETR
+from bev_perception.detection.streampetr.stream import Stream
 
 config, overrides = config_from_args(__doc__)
 run_folder = start_run(config, overrides)
@@ -43,6 +43,7 @@ frames = load_frames(root, version="v1.0-mini", split="mini_val")
 model = StreamPETR(config.detector).eval()
 load_checkpoint(model, data_root() / config.detector.checkpoint)
 model.to(device)
+stream = Stream(model, device)
 classes = config.detector.architecture.classes
 official_dir = data_root() / "reference" / "nuscenes_mini_official"
 official = (
@@ -72,7 +73,6 @@ def decode(frame):
 results: dict[str, list] = {}
 checks: dict[str, list] = {"lidar2img_max_rel": [], "image_max_abs": [], "image_mean_abs": []}
 timings = []
-memory = None
 with torch.no_grad(), ThreadPoolExecutor(4, thread_name_prefix="decode") as pool:
     pending = [pool.submit(decode, f) for f in frames[:4]]
     for k, frame in enumerate(frames):
@@ -84,36 +84,15 @@ with torch.no_grad(), ThreadPoolExecutor(4, thread_name_prefix="decode") as pool
         ref_to_image, image_to_ref, focal = camera_inputs(
             frame.intrinsics, frame.camera_to_reference, rule
         )
-        if k == 0 or frame.scene != frames[k - 1].scene:
-            memory = model.initial_memory(batch=1)
-        else:
-            previous = frames[k - 1]
-            motion = np.linalg.inv(frame.reference_to_world) @ previous.reference_to_world
-            memory = advance_memory(
-                memory=memory,
-                current_from_previous=torch.from_numpy(motion.astype(np.float32))[None].to(device),
-                elapsed_s=torch.tensor([frame.timestamp_s - previous.timestamp_s], device=device),
-                length=config.detector.architecture.memory_len,
-            )
-        out = model(
-            images=images[None],
-            image_from_ref_inv=torch.from_numpy(image_to_ref.astype(np.float32))[None].to(device),
-            focal_px=torch.from_numpy(focal.astype(np.float32))[None].to(device),
-            memory=memory,
-        )
-        memory = out.memory
-        det = model.detections(out)[0]
-        boxes, scores, labels = (
-            det.boxes.cpu().numpy(),
-            det.scores.cpu().numpy(),
-            det.labels.cpu().numpy(),
-        )
+        if k > 0 and frame.scene != frames[k - 1].scene:
+            stream.reset()
+        det = stream(images, image_to_ref, focal, frame.timestamp_s, frame.reference_to_world)
         timings.append(time.perf_counter() - start)
         results[frame.token] = to_submission(
             token=frame.token,
-            boxes=boxes,
-            scores=scores,
-            labels=labels,
+            boxes=det.boxes,
+            scores=det.scores,
+            labels=det.labels,
             classes=classes,
             reference_to_ego=frame.reference_to_ego,
             ego_to_world=frame.ego_to_world,

@@ -1,22 +1,35 @@
-"""Run the StreamPETR port on the vehicle's snippets and write its detections in the ego frame.
+"""Run the StreamPETR port on the vehicle's snippets, then compare its detections with the
+vehicle's logged ones: the one command for inference and evaluation.
 
-  uv run python scripts/run_snippet.py                     # every snippet, every keyframe
-  uv run python scripts/run_snippet.py --snippets snippet_03_20261030T190246Z --every 5
+  uv run python scripts/run_snippet.py              # 3 snippets x ~600 keyframes, ~6 min (M3)
   uv run python scripts/run_snippet.py --snippets snippet_03_20261030T190246Z --keyframes 200:300
 
-The four fisheyes are resampled into the six nuScenes-like virtual cameras of
-yamls/detector.yaml (geometry/virtual_camera.py), on the GPU with one grid_sample. The
-network's reference frame is placed on the vehicle by detector.reference_to_ego. Memory is
-reset at each snippet and moved between keyframes with the RTK ego motion and real time.
+Adaptation to the vehicle (docs/findings.md):
+- Views: the six camera slots the checkpoint was trained on (yamls/detector.yaml) are virtual
+  pinhole cameras, each resampled on the GPU with one fixed grid_sample lookup from the real
+  camera that sees it nearest its axis (geometry/virtual_camera.py). CAM_FRONT comes from the
+  windshield camera (--front wide, 1.38 m high, near nuScenes' 1.5 m) or the bumper fisheye.
+- Dashboard: the windshield camera sees the dashboard, which the network takes for a bus ahead.
+  It is found as the still region at the bottom of moving frames and filled with the
+  normalization mean (zeros after normalization: no signal).
+- Frames: the network's reference frame sits where it sits on the nuScenes car
+  (detector.reference_to_ego); boxes go back to the ego frame with the same transform.
+- Time: the windshield camera is up to ~30 ms off the fisheyes; it is placed with the ego pose
+  at its own capture time. The memory is moved between keyframes with the RTK ego motion and
+  the real elapsed time (keyframes are 65-270 ms apart).
+- Memory rate: keyframe n uses memory n % --streams, so each memory sees frames ~0.5 s apart
+  (5 streams), the rate it was trained at, while every keyframe is still detected.
 
-Run folder <BEV_OUTPUT_ROOT>/birmingham/<date-time>/: config.yaml, run.yaml, and per snippet
-<snippet>/detections.csv (keyframe, timestamp, then app/eval/ego_boxes.COLUMNS; scores
->= --min-score), plus summary.yaml (timings). Draw them: scripts/view_snippet.py --detections.
+Run folder <BEV_OUTPUT_ROOT>/birmingham/<date-time>/: config.yaml, run.yaml, per snippet
+<snippet>/detections.csv (keyframe, timestamp, then app/eval/ego_boxes.COLUMNS, scores >=
+--min-score), summary.yaml (timings), agreement.yaml (app/eval/logged.py). Draw the boxes:
+scripts/view_snippet.py --detections. Needs the ffmpeg program.
 """
 
 import argparse
 import csv
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -32,16 +45,20 @@ from bev_perception.app.datasets.birmingham import (
     snippets,
 )
 from bev_perception.app.eval.ego_boxes import COLUMNS, to_ego_rows
+from bev_perception.app.eval.logged import compare_run, report
 from bev_perception.base.common.device import get_device
 from bev_perception.base.common.env import data_root
 from bev_perception.base.common.rotation import pose
 from bev_perception.base.common.run import start_run
+from bev_perception.base.config.detector import DetectorConfig
 from bev_perception.base.config.loader import load_config
 from bev_perception.detection.preprocess import ResizeCrop, camera_inputs, prepare_images
 from bev_perception.detection.streampetr.checkpoint import load_checkpoint
-from bev_perception.detection.streampetr.memory import advance_memory
 from bev_perception.detection.streampetr.model import StreamPETR
+from bev_perception.detection.streampetr.stream import Stream
 from bev_perception.geometry.virtual_camera import (
+    FisheyeCamera,
+    VirtualCamera,
     camera_rotation,
     occluded_below,
     remap_grid,
@@ -62,126 +79,91 @@ WIDE = "CAM_FRONT_WIDE"
 WIDE_SIZE = (1280, 720)  # decoded size: 1 source px per virtual px, so the lookup does not alias
 WIDE_MAX_THETA_DEG = 85.0  # beyond its 120 deg image and calibrated range
 
-parser = argparse.ArgumentParser(
-    description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
-)
-parser.add_argument("--snippets", nargs="+", help="snippet folder names (default: all)")
-parser.add_argument("--every", type=int, default=1, help="use every n-th keyframe (5: ~2 Hz)")
-parser.add_argument(
-    "--keyframes", default=":", help="START:STOP slice of each snippet, e.g. 200:300 (~10 s)"
-)
-parser.add_argument("--min-score", type=float, default=0.1, help="lower scores are not written")
-parser.add_argument(
-    "--no-memory", action="store_true", help="diagnostic: reset the memory at every keyframe"
-)
-parser.add_argument(
-    "--streams",
-    type=int,
-    default=1,
-    help="memories used in turn: keyframe n uses memory n %% streams, so each memory sees "
-    "frames streams x ~0.1 s apart (5: ~0.5 s, the training rate) while every keyframe is run",
-)
-parser.add_argument(
-    "--front",
-    choices=["fisheye", "wide"],
-    default="fisheye",
-    help="source of CAM_FRONT: the bumper fisheye (0.79 m high) or the windshield camera "
-    "(1.38 m, nearer nuScenes' 1.5 m; ~30 ms off the fisheyes, compensated with its own pose)",
-)
-parser.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE", help="override settings")
-args = parser.parse_args()
 
-overrides = ["data.dataset=birmingham", *args.set]
-config = load_config(overrides)
-run_folder = start_run(config, overrides)
-device = get_device()
-root = data_root() / config.dataset.path
-cameras = load_cameras(root)
-image = config.detector.image
-classes = config.detector.architecture.classes
-
-# virtual cameras and their lookup grids, once
-reference_to_ego = pose(
-    config.detector.reference_to_ego.rotation_wxyz, config.detector.reference_to_ego.translation
-)
-if args.front == "wide":
-    SOURCE["CAM_FRONT"] = WIDE
-    cameras[WIDE] = cameras[WIDE].resized(*WIDE_SIZE)
-sources = sorted(set(SOURCE.values()))
-virtual, grids = [], []
-for slot in config.detector.virtual_cameras:
-    k = np.array([[slot.fx, 0, slot.cx], [0, slot.fy, slot.cy], [0, 0, 1.0]])
-    rotation = camera_rotation(slot.yaw_deg, slot.pitch_deg, slot.roll_deg)
-    v = virtual_camera(
-        slot.name, k, image.width, image.height, rotation, cameras[SOURCE[slot.name]]
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    max_theta = WIDE_MAX_THETA_DEG if v.source == WIDE else FISHEYE_MAX_THETA_DEG
-    grid, valid = remap_grid(v, cameras[v.source], max_theta)
-    if not valid.all():
-        raise ValueError(f"{slot.name}: {1 - valid.mean():.1%} of the view is outside {v.source}")
-    virtual.append(v)
-    grids.append(grid)
-grid = torch.from_numpy(np.stack(grids)).to(device)  # (6, H, W, 2)
-identity = ResizeCrop(1.0, (image.width, image.height), (0, 0, image.width, image.height))
-reference_from_ego = np.linalg.inv(reference_to_ego)
+    parser.add_argument("--snippets", nargs="+", help="snippet folder names (default: all)")
+    parser.add_argument("--keyframes", default=":", help="START:STOP slice of each snippet")
+    parser.add_argument("--every", type=int, default=1, help="use every n-th keyframe")
+    parser.add_argument("--front", choices=["wide", "fisheye"], default="wide",
+                        help="source of CAM_FRONT: windshield camera or bumper fisheye")  # fmt: skip
+    parser.add_argument("--streams", type=int, default=5,
+                        help="memories used in turn (5: each sees frames ~0.5 s apart)")  # fmt: skip
+    parser.add_argument("--min-score", type=float, default=0.1, help="lower scores not written")
+    parser.add_argument("--score", type=float, default=0.4, help="evaluation: our score cut")
+    parser.add_argument("--max-range", type=float, default=50.0, help="evaluation: range, m")
+    parser.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE", help="settings")
+    args = parser.parse_args()
+    if args.streams < 1 or args.every < 1:
+        parser.error("--streams and --every must be >= 1")
+    return args
 
 
-def network_cameras(ego_now_from_ego_at_capture: dict[str, np.ndarray]):
-    """The head's camera inputs. A camera not captured at the keyframe time is placed by the
-    ego motion between its capture and the keyframe (T_ego(t0)<-ego(t_capture)); the virtual
-    camera moves with its source, so its lookup grid stays valid."""
-    poses = [
-        reference_from_ego @ ego_now_from_ego_at_capture.get(v.source, np.eye(4)) @ v.camera_to_ego
-        for v in virtual
-    ]
-    _, image_to_ref, focal = camera_inputs(
-        np.stack([v.k for v in virtual]), np.stack(poses), identity
-    )
-    return (
-        torch.from_numpy(image_to_ref.astype(np.float32))[None].to(device),
-        torch.from_numpy(focal.astype(np.float32))[None].to(device),
-    )
-
-
-image_to_ref, focal = network_cameras({})
-
-model = StreamPETR(config.detector).eval()
-load_checkpoint(model, data_root() / config.detector.checkpoint)
-model.to(device)
-print(f"device {device} -> {run_folder}")
-
-summary = {}
-chosen = [root / s for s in args.snippets] if args.snippets else snippets(root)
-with torch.no_grad():
-    for snippet in chosen:
-        start, stop = (int(x) if x else None for x in args.keyframes.split(":"))
-        keyframes = load_keyframes(snippet)[start:stop][:: args.every]
-        readers = {
-            s: VideoReader(
-                snippet / "video" / f"{s}.mkv",
-                (cameras[s].width, cameras[s].height),
-                scale=s == WIDE,
+def build_views(
+    detector: DetectorConfig, cameras: dict[str, FisheyeCamera], source: dict[str, str]
+) -> tuple[list[VirtualCamera], list[np.ndarray]]:
+    """Goal: the six virtual cameras, in the checkpoint's camera order, and their lookup grids
+    ((H, W, 2) float32, remap_grid). Every virtual pixel must land inside its source."""
+    image = detector.image
+    views, grids = [], []
+    for slot in detector.virtual_cameras:
+        k = np.array([[slot.fx, 0, slot.cx], [0, slot.fy, slot.cy], [0, 0, 1.0]])
+        rotation = camera_rotation(slot.yaw_deg, slot.pitch_deg, slot.roll_deg)
+        real = cameras[source[slot.name]]
+        view = virtual_camera(slot.name, k, image.width, image.height, rotation, real)
+        max_theta = WIDE_MAX_THETA_DEG if real.name == WIDE else FISHEYE_MAX_THETA_DEG
+        grid, valid = remap_grid(view, real, max_theta)
+        if not valid.all():
+            raise ValueError(
+                f"{slot.name}: {1 - valid.mean():.1%} of the view is outside {real.name}"
             )
-            for s in sources
-        }
-        wide_poses = load_frame_poses(snippet, WIDE) if WIDE in sources else {}
-        # The windshield camera sees the dashboard (~11% of CAM_FRONT); left in, the network
-        # reads it as a bus ahead. Fill it with the normalization mean, which the network
-        # receives as zeros: no signal. (Black, never seen in nuScenes views, still gave a
-        # phantom bus at a crossing in snippet 01.)
-        fill = torch.tensor(image.mean, device=device)[:, None]
-        dashboard = {}
-        if WIDE in sources:
-            rows = dashboard_rows(snippet, WIDE, WIDE_SIZE)
-            for i, v in enumerate(virtual):
-                if v.source == WIDE:
-                    mask = occluded_below(grids[i], rows, *WIDE_SIZE)
-                    dashboard[i] = torch.from_numpy(mask).to(device)
-                    print(f"{snippet.name}: dashboard covers {mask.mean():.1%} of {v.name}")
-        out_dir = run_folder / snippet.name
-        out_dir.mkdir()
-        decode_s, network_s, written = [], [], []
-        previous, memories = {}, {}  # per stream: (time, reference_to_world), memory
+        views.append(view)
+        grids.append(grid)
+    return views, grids
+
+
+def dashboard_masks(
+    snippet: Path, views: list[VirtualCamera], grids: list[np.ndarray], device: torch.device
+) -> dict[int, torch.Tensor]:
+    """Goal: view index -> (H, W) bool, the pixels of views from the windshield camera that
+    show the dashboard. Found per snippet from its moving frames (birmingham.dashboard_rows)."""
+    if not any(v.source == WIDE for v in views):
+        return {}
+    rows = dashboard_rows(snippet, WIDE, WIDE_SIZE)
+    masks = {}
+    for i, view in enumerate(views):
+        if view.source == WIDE:
+            mask = occluded_below(grids[i], rows, *WIDE_SIZE)
+            masks[i] = torch.from_numpy(mask).to(device)
+            print(f"{snippet.name}: dashboard covers {mask.mean():.1%} of {view.name}")
+    return masks
+
+
+def detect_snippet(snippet, keyframes, cameras, views, grids, model, args, config, device):
+    """Goal: our detections on the chosen keyframes of one snippet, as ego-frame rows, and the
+    per-keyframe times (decode; upload + resampling + network + decode to the CPU), s."""
+    image, classes = config.detector.image, config.detector.architecture.classes
+    ref = config.detector.reference_to_ego
+    reference_to_ego = pose(ref.rotation_wxyz, ref.translation)
+    reference_from_ego = np.linalg.inv(reference_to_ego)
+    identity = ResizeCrop(1.0, (image.width, image.height), (0, 0, image.width, image.height))
+    intrinsics = np.stack([v.k for v in views])
+    grid = torch.from_numpy(np.stack(grids)).to(device)  # (6, H, W, 2)
+    masks = dashboard_masks(snippet, views, grids, device)
+    fill = torch.tensor(image.mean, device=device)[:, None]
+    wide_poses = load_frame_poses(snippet, WIDE) if any(v.source == WIDE for v in views) else {}
+    streams = [Stream(model, device) for _ in range(args.streams)]  # new memories per snippet
+
+    sources = sorted({v.source for v in views})
+    readers = {
+        s: VideoReader(snippet / "video" / f"{s}.mkv", (cameras[s].width, cameras[s].height),
+                       scale=s == WIDE)
+        for s in sources
+    }  # fmt: skip
+    rows, decode_s, gpu_s = [], [], []
+    try:
         for n, kf in enumerate(keyframes):
             start = time.perf_counter()
             frames = {
@@ -191,69 +173,89 @@ with torch.no_grad():
 
             start = time.perf_counter()
             raw = {s: f.to(device).permute(2, 0, 1)[None].float() for s, f in frames.items()}
-            views = torch.cat(
-                [
-                    F.grid_sample(
-                        raw[v.source], grid[i : i + 1], mode="bilinear", align_corners=False
-                    )
-                    for i, v in enumerate(virtual)
-                ]
-            )
-            for i, mask in dashboard.items():
-                views[i][:, mask] = fill
-            views = views.round().clamp(0, 255)  # as uint8 images, like the nuScenes pipeline
-            images = prepare_images(views, identity, image, resized=True)
-            if wide_poses:  # the windshield camera's own capture pose
+            sampled = torch.cat([
+                F.grid_sample(raw[v.source], grid[i : i + 1], mode="bilinear", align_corners=False)
+                for i, v in enumerate(views)
+            ])  # fmt: skip
+            for i, mask in masks.items():
+                sampled[i][:, mask] = fill
+            sampled = sampled.round().clamp(0, 255)  # uint8 values, like decoded images
+            images = prepare_images(sampled, identity, image, resized=True)
+            # each camera at the keyframe time: T_ego(t_kf)<-ego(t_capture) @ T_ego<-cam
+            moved = {}
+            if wide_poses:
                 _, wide_ego_to_world = wide_poses[kf.frame_index[WIDE]]
-                motion = np.linalg.inv(kf.ego_to_world) @ wide_ego_to_world
-                image_to_ref, focal = network_cameras({WIDE: motion})
-            reference_to_world = kf.ego_to_world @ reference_to_ego
-            stream = n % args.streams
-            if stream not in previous or args.no_memory:
-                memory = model.initial_memory(batch=1)
-            else:
-                last_time, last_pose = previous[stream]
-                motion = np.linalg.inv(reference_to_world) @ last_pose
-                memory = advance_memory(
-                    memory=memories[stream],
-                    current_from_previous=torch.from_numpy(motion.astype(np.float32))[None].to(
-                        device
-                    ),
-                    elapsed_s=torch.tensor([kf.timestamp_s - last_time], device=device),
-                    length=config.detector.architecture.memory_len,
-                )
-            output = model(images[None], image_to_ref, focal, memory)
-            memories[stream] = output.memory
-            det = model.detections(output)[0]
-            boxes, scores, labels = (
-                det.boxes.cpu().numpy(),
-                det.scores.cpu().numpy(),
-                det.labels.cpu().numpy(),
+                moved[WIDE] = np.linalg.inv(kf.ego_to_world) @ wide_ego_to_world
+            camera_to_ref = np.stack([
+                reference_from_ego @ moved.get(v.source, np.eye(4)) @ v.camera_to_ego for v in views
+            ])  # fmt: skip
+            _, image_to_ref, focal = camera_inputs(intrinsics, camera_to_ref, identity)
+            det = streams[n % len(streams)](
+                images, image_to_ref, focal, kf.timestamp_s, kf.ego_to_world @ reference_to_ego
             )
-            network_s.append(time.perf_counter() - start)
-            previous[stream] = (kf.timestamp_s, reference_to_world)
+            gpu_s.append(time.perf_counter() - start)
 
-            rows = to_ego_rows(boxes, scores, labels, classes, reference_to_ego, args.min_score)
-            written += [{"keyframe": kf.index, "timestamp": kf.timestamp_s, **row} for row in rows]
+            boxes = to_ego_rows(det.boxes, det.scores, det.labels, classes, reference_to_ego,
+                                args.min_score)  # fmt: skip
+            rows += [{"keyframe": kf.index, "timestamp": kf.timestamp_s, **b} for b in boxes]
             if n % 100 == 0:
-                strong = sum(r["score"] >= 0.3 for r in rows)
-                print(f"{snippet.name} keyframe {kf.index}: {strong} boxes with score >= 0.3, "
-                      f"{network_s[-1] * 1000:.0f} ms")  # fmt: skip
-        with open(out_dir / "detections.csv", "w", newline="") as file:
-            writer = csv.DictWriter(file, fieldnames=["keyframe", "timestamp", *COLUMNS])
-            writer.writeheader()
-            writer.writerows(written)
-        for r in readers.values():
-            r.close()
-        summary[snippet.name] = {
-            "keyframes": len(keyframes),
-            "decode_ms_median": float(np.median(decode_s) * 1000),
-            "network_ms_median": float(np.median(network_s) * 1000),
-            "network_ms_p95": float(np.percentile(network_s, 95) * 1000),
-        }
-        print(yaml.safe_dump({snippet.name: summary[snippet.name]}, sort_keys=False))
+                strong = sum(b["score"] >= args.score for b in boxes)
+                print(f"{snippet.name} keyframe {kf.index}: {strong} boxes with score >= "
+                      f"{args.score:g}, {gpu_s[-1] * 1000:.0f} ms")  # fmt: skip
+    finally:
+        for reader in readers.values():
+            reader.close()
+    return rows, decode_s, gpu_s
 
-(run_folder / "summary.yaml").write_text(
-    yaml.safe_dump({"device": str(device), **summary}, sort_keys=False)
-)
-print(f"detections: {run_folder}/<snippet>/detections.csv")
+
+def main():
+    args = parse_args()
+    overrides = ["data.dataset=birmingham", *args.set]
+    config = load_config(overrides)
+    run_folder = start_run(config, overrides)
+    device = get_device()
+    root = data_root() / config.dataset.path
+
+    cameras = load_cameras(root)
+    source = dict(SOURCE)
+    if args.front == "wide":
+        source["CAM_FRONT"] = WIDE
+        cameras[WIDE] = cameras[WIDE].resized(*WIDE_SIZE)  # decoded at this size by ffmpeg
+    views, grids = build_views(config.detector, cameras, source)
+
+    model = StreamPETR(config.detector).eval()
+    load_checkpoint(model, data_root() / config.detector.checkpoint)
+    model.to(device)
+    print(f"device {device} -> {run_folder}")
+
+    start, stop = (int(x) if x else None for x in args.keyframes.split(":"))
+    chosen = [root / s for s in args.snippets] if args.snippets else snippets(root)
+    summary = {"device": str(device)}
+    with torch.no_grad():
+        for snippet in chosen:
+            keyframes = load_keyframes(snippet)[start:stop][:: args.every]
+            rows, decode_s, gpu_s = detect_snippet(
+                snippet, keyframes, cameras, views, grids, model, args, config, device
+            )
+            (run_folder / snippet.name).mkdir()
+            with open(run_folder / snippet.name / "detections.csv", "w", newline="") as file:
+                writer = csv.DictWriter(file, fieldnames=["keyframe", "timestamp", *COLUMNS])
+                writer.writeheader()
+                writer.writerows(rows)
+            summary[snippet.name] = {
+                "keyframes": len(keyframes),
+                "decode_ms_median": float(np.median(decode_s) * 1000),
+                "network_ms_median": float(np.median(gpu_s) * 1000),
+                "network_ms_p95": float(np.percentile(gpu_s, 95) * 1000),
+            }
+            print(yaml.safe_dump({snippet.name: summary[snippet.name]}, sort_keys=False))
+    (run_folder / "summary.yaml").write_text(yaml.safe_dump(summary, sort_keys=False))
+
+    result = compare_run(run_folder, root, args.score, args.max_range)
+    (run_folder / "agreement.yaml").write_text(yaml.safe_dump(result, sort_keys=False))
+    print(report(result))
+    print(f"\n-> {run_folder}: <snippet>/detections.csv, summary.yaml, agreement.yaml")
+
+
+if __name__ == "__main__":
+    main()
