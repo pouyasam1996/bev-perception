@@ -4,6 +4,7 @@
 #   yamls/main.yaml               data       base/config/run.py  (this file)
 #   yamls/pipeline.yaml           pipeline   base/config/pipeline.py
 #   yamls/detector.yaml           detector   base/config/detector.py
+#   yamls/video.yaml              video      base/config/video.py
 #   yamls/datasets/<name>.yaml    dataset    base/config/dataset.py  (facts, never tuned)
 #
 # Change single values from the command line: --set section.key=value, e.g.

@@ -1,0 +1,7 @@
+# Result videos -> base/config/video.py (cfg.video), used by scripts/make_video.py.
+
+score_threshold: 0.25    # detections below this score are not drawn (the evaluator uses them all)
+ground_truth: true       # also draw the labelled boxes, in green
+fps: 2                   # frames per second; nuScenes keyframes come at 2 Hz, so 2 = real time
+camera_width: 640        # px, width of each of the six camera views
+bev_range_m: 50.0        # the top view shows this far from the car in every direction
