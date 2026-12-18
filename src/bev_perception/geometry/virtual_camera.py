@@ -177,6 +177,17 @@ def remap_grid(
     return grid.astype(np.float32), valid
 
 
+def occluded_below(grid: np.ndarray, first_row: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Goal: (H, W) bool, the virtual pixels that sample a source pixel at or below first_row of
+    its column: a region of the source image the car itself covers (a dashboard).
+
+    Inputs: grid (H, W, 2) from remap_grid (align_corners=False convention); first_row (width,)
+    in source pixels, for a source image of width x height."""
+    u = np.clip(np.round(((grid[..., 0] + 1) * width - 1) / 2), 0, width - 1).astype(int)
+    v = ((grid[..., 1] + 1) * height - 1) / 2
+    return v >= first_row[u] - 0.5  # -0.5: bilinear sampling half a pixel above still mixes it in
+
+
 def sampling_ratio(virtual: VirtualCamera, source: SourceCamera) -> float:
     """Goal: median distance, in source pixels, between horizontally neighbouring virtual pixels.
 

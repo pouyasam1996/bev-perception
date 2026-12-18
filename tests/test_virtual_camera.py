@@ -15,6 +15,7 @@ from bev_perception.geometry.virtual_camera import (
     PinholeCamera,
     camera_rotation,
     kannala_brandt,
+    occluded_below,
     remap_grid,
     sampling_ratio,
     virtual_camera,
@@ -206,3 +207,13 @@ def test_pinhole_source_rejects_points_behind_it():
     source = PinholeCamera("CAM", K, 1920, 1536, np.eye(4))
     _, theta = source.project(np.array([[0.0, 0, -1], [1.0, 0, 1]]))
     assert np.allclose(np.degrees(theta), [180, 45])
+
+
+def test_occluded_below_marks_pixels_sampling_the_covered_rows():
+    # an identity grid (virtual = source, 8 x 6): pixel (row, col) samples source (row, col)
+    w, h = 8, 6
+    cols, rows = np.meshgrid(np.arange(w), np.arange(h))
+    grid = np.stack([(2 * cols + 1) / w - 1, (2 * rows + 1) / h - 1], axis=-1)
+    first_row = np.array([6, 6, 4, 4, 3, 3, 5, 6])  # 6 = nothing covered in that column
+    mask = occluded_below(grid, first_row, w, h)
+    np.testing.assert_array_equal(mask, rows >= first_row[cols])
