@@ -2,6 +2,5 @@
 # (1600x900, 12 Hz), 3D boxes at 2 Hz. Used only to check that the detector port reproduces
 # the published model before it is pointed at our vehicle.
 name: nuscenes_mini
-loader: nuscenes          # app/datasets/nuscenes.py
 path: nuscenes            # relative to BEV_DATA_ROOT; holds v1.0-mini/, samples/, sweeps/
 held_out: false
