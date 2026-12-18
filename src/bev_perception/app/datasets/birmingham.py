@@ -72,6 +72,19 @@ def load_keyframes(snippet: Path) -> list[Keyframe]:
     return sorted(out, key=lambda k: k.timestamp_s)
 
 
+def load_frame_poses(snippet: Path, camera: str) -> dict[int, tuple[float, np.ndarray]]:
+    """Goal: frame index -> (capture time, unix s; T_world<-ego at that time) for one camera's
+    video, from frames.csv. Needed for the front wide camera, which is not captured at the
+    keyframe time (up to ~30 ms off)."""
+    out = {}
+    for row in _rows(snippet / "frames.csv"):
+        if row["camera"] == camera:
+            rotation = [float(row[k]) for k in ("ego_qw", "ego_qx", "ego_qy", "ego_qz")]
+            translation = [float(row[k]) for k in ("ego_x", "ego_y", "ego_z")]
+            out[int(row["frame_index"])] = (float(row["timestamp"]), pose(rotation, translation))
+    return out
+
+
 def load_logged_boxes(snippet: Path) -> dict[int, list[dict]]:
     """Goal: the vehicle's own detections (boxes.csv) by keyframe; values as floats, except
     track_id and category (strings). Ego frame, centre of the box (z = height / 2)."""
