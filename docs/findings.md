@@ -136,3 +136,32 @@ Matched vehicles (4 m), range error ours - logged, median [p25, p75]:
 - Speed difference: median 0.00 m/s for vehicles and pedestrians.
 - Time per keyframe: decode 25 ms; upload, resampling, network and decode to the CPU
   166-167 ms median, p95 167-175 ms per snippet.
+
+## How to rerun
+
+nuScenes v1.0-mini, the reproduction. Needs nuScenes in `<BEV_DATA_ROOT>/nuscenes`. Scoring
+needs the official code, built once on the CPU with `bash scripts/reference/setup_reference.sh`
+(into `.venv-reference`).
+
+```bash
+uv run python scripts/run_nuscenes.py --set detector.image.resize=pil   # exact official inputs
+RUN=$(ls -d outputs/nuscenes_mini/* | tail -1)
+.venv-reference/bin/python scripts/reference/evaluate_nuscenes.py $RUN/results_nusc.json
+uv run python scripts/run_nuscenes_virtual.py --slots config            # the vehicle's path
+uv run python scripts/make_video.py $RUN                                # boxes on the cameras
+uv run python scripts/compare_reference.py     # port vs official, stage by stage
+```
+
+`compare_reference.py` needs the reference dump from `scripts/reference/dump_reference.py`.
+
+The vehicle's snippets, after `scripts/run_snippet.py`:
+
+```bash
+RUN=$(ls -d outputs/birmingham/* | tail -1)
+SNIPPET=data/birmingham/driving_snippets_package/snippet_03_20261030T190246Z
+uv run python scripts/ground_view.py $SNIPPET 200 --detections $RUN/$(basename $SNIPPET)/detections.csv
+uv run python scripts/compare_logged.py $RUN --score 0.3      # compare again at another cut
+```
+
+`ground_view.py` builds a top view of the ground from the calibration alone: lane lines must
+run straight across the camera seams, and boxes must sit on their tyres.
