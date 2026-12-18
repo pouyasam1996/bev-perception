@@ -12,6 +12,7 @@ from bev_perception.base.config.loader import load_config
 from bev_perception.geometry.virtual_camera import (
     LEVEL,
     FisheyeCamera,
+    PinholeCamera,
     camera_rotation,
     kannala_brandt,
     remap_grid,
@@ -185,3 +186,23 @@ def test_configured_slots_cover_all_directions():
         "CAM_FRONT", "CAM_FRONT_RIGHT", "CAM_FRONT_LEFT",
         "CAM_BACK", "CAM_BACK_LEFT", "CAM_BACK_RIGHT",
     ]  # fmt: skip
+
+
+def test_pinhole_source_with_the_same_camera_is_the_identity():
+    """A virtual camera equal to a pinhole source reads every pixel from itself."""
+    pose = np.eye(4)
+    pose[:3, :3] = camera_rotation(30, 0, 0)
+    k = np.array([[550.0, 0, 352], [0, 550, 128], [0, 0, 1]])
+    source = PinholeCamera("CAM", k, 704, 256, pose)
+    virtual = virtual_camera("CAM", k, 704, 256, pose[:3, :3], source)
+    grid, valid = remap_grid(virtual, source, max_theta_deg=89)
+    assert valid.all()
+    u, v = np.meshgrid(np.arange(704.0), np.arange(256.0))
+    px = ((grid.astype(np.float64) + 1) * [704, 256] - 1) / 2
+    assert np.abs(px - np.stack([u, v], -1)).max() < 1e-3
+
+
+def test_pinhole_source_rejects_points_behind_it():
+    source = PinholeCamera("CAM", K, 1920, 1536, np.eye(4))
+    _, theta = source.project(np.array([[0.0, 0, -1], [1.0, 0, 1]]))
+    assert np.allclose(np.degrees(theta), [180, 45])

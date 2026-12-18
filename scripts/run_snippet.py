@@ -2,6 +2,7 @@
 
   uv run python scripts/run_snippet.py                     # every snippet, every keyframe
   uv run python scripts/run_snippet.py --snippets snippet_03_20261030T190246Z --every 5
+  uv run python scripts/run_snippet.py --snippets snippet_03_20261030T190246Z --keyframes 200:300
 
 The four fisheyes are resampled into the six nuScenes-like virtual cameras of
 yamls/detector.yaml (geometry/virtual_camera.py), on the GPU with one grid_sample. The
@@ -56,7 +57,20 @@ parser = argparse.ArgumentParser(
 )
 parser.add_argument("--snippets", nargs="+", help="snippet folder names (default: all)")
 parser.add_argument("--every", type=int, default=1, help="use every n-th keyframe (5: ~2 Hz)")
+parser.add_argument(
+    "--keyframes", default=":", help="START:STOP slice of each snippet, e.g. 200:300 (~10 s)"
+)
 parser.add_argument("--min-score", type=float, default=0.1, help="lower scores are not written")
+parser.add_argument(
+    "--no-memory", action="store_true", help="diagnostic: reset the memory at every keyframe"
+)
+parser.add_argument(
+    "--streams",
+    type=int,
+    default=1,
+    help="memories used in turn: keyframe n uses memory n %% streams, so each memory sees "
+    "frames streams x ~0.1 s apart (5: ~0.5 s, the training rate) while every keyframe is run",
+)
 parser.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE", help="override settings")
 args = parser.parse_args()
 
@@ -107,14 +121,16 @@ summary = {}
 chosen = [root / s for s in args.snippets] if args.snippets else snippets(root)
 with torch.no_grad():
     for snippet in chosen:
-        keyframes = load_keyframes(snippet)[:: args.every]
+        start, stop = (int(x) if x else None for x in args.keyframes.split(":"))
+        keyframes = load_keyframes(snippet)[start:stop][:: args.every]
         readers = {
             s: VideoReader(snippet / "video" / f"{s}.mkv", (cameras[s].width, cameras[s].height))
             for s in sources
         }
         out_dir = run_folder / snippet.name
         out_dir.mkdir()
-        decode_s, network_s, previous, memory, written = [], [], None, None, []
+        decode_s, network_s, written = [], [], []
+        previous, memories = {}, {}  # per stream: (time, reference_to_world), memory
         for n, kf in enumerate(keyframes):
             start = time.perf_counter()
             frames = [torch.from_numpy(readers[s].array(kf.frame_index[s]).copy()) for s in sources]
@@ -126,20 +142,22 @@ with torch.no_grad():
             views = views.round().clamp(0, 255)  # as uint8 images, like the nuScenes pipeline
             images = prepare_images(views, identity, image, resized=True)
             reference_to_world = kf.ego_to_world @ reference_to_ego
-            if previous is None:
+            stream = n % args.streams
+            if stream not in previous or args.no_memory:
                 memory = model.initial_memory(batch=1)
             else:
-                motion = np.linalg.inv(reference_to_world) @ previous[1]
+                last_time, last_pose = previous[stream]
+                motion = np.linalg.inv(reference_to_world) @ last_pose
                 memory = advance_memory(
-                    memory=memory,
+                    memory=memories[stream],
                     current_from_previous=torch.from_numpy(motion.astype(np.float32))[None].to(
                         device
                     ),
-                    elapsed_s=torch.tensor([kf.timestamp_s - previous[0]], device=device),
+                    elapsed_s=torch.tensor([kf.timestamp_s - last_time], device=device),
                     length=config.detector.architecture.memory_len,
                 )
             output = model(images[None], image_to_ref, focal, memory)
-            memory = output.memory
+            memories[stream] = output.memory
             det = model.detections(output)[0]
             boxes, scores, labels = (
                 det.boxes.cpu().numpy(),
@@ -147,7 +165,7 @@ with torch.no_grad():
                 det.labels.cpu().numpy(),
             )
             network_s.append(time.perf_counter() - start)
-            previous = (kf.timestamp_s, reference_to_world)
+            previous[stream] = (kf.timestamp_s, reference_to_world)
 
             rows = to_ego_rows(boxes, scores, labels, classes, reference_to_ego, args.min_score)
             written += [{"keyframe": kf.index, "timestamp": kf.timestamp_s, **row} for row in rows]
