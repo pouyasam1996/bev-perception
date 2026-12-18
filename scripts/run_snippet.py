@@ -25,6 +25,7 @@ from torch.nn import functional as F
 
 from bev_perception.app.datasets.birmingham import (
     VideoReader,
+    dashboard_rows,
     load_cameras,
     load_frame_poses,
     load_keyframes,
@@ -40,7 +41,12 @@ from bev_perception.detection.preprocess import ResizeCrop, camera_inputs, prepa
 from bev_perception.detection.streampetr.checkpoint import load_checkpoint
 from bev_perception.detection.streampetr.memory import advance_memory
 from bev_perception.detection.streampetr.model import StreamPETR
-from bev_perception.geometry.virtual_camera import camera_rotation, remap_grid, virtual_camera
+from bev_perception.geometry.virtual_camera import (
+    camera_rotation,
+    occluded_below,
+    remap_grid,
+    virtual_camera,
+)
 
 # which real camera each virtual slot is sampled from: the one that sees it nearest its axis
 SOURCE = {
@@ -159,6 +165,19 @@ with torch.no_grad():
             for s in sources
         }
         wide_poses = load_frame_poses(snippet, WIDE) if WIDE in sources else {}
+        # The windshield camera sees the dashboard (~11% of CAM_FRONT); left in, the network
+        # reads it as a bus ahead. Fill it with the normalization mean, which the network
+        # receives as zeros: no signal. (Black, never seen in nuScenes views, still gave a
+        # phantom bus at a crossing in snippet 01.)
+        fill = torch.tensor(image.mean, device=device)[:, None]
+        dashboard = {}
+        if WIDE in sources:
+            rows = dashboard_rows(snippet, WIDE, WIDE_SIZE)
+            for i, v in enumerate(virtual):
+                if v.source == WIDE:
+                    mask = occluded_below(grids[i], rows, *WIDE_SIZE)
+                    dashboard[i] = torch.from_numpy(mask).to(device)
+                    print(f"{snippet.name}: dashboard covers {mask.mean():.1%} of {v.name}")
         out_dir = run_folder / snippet.name
         out_dir.mkdir()
         decode_s, network_s, written = [], [], []
@@ -180,6 +199,8 @@ with torch.no_grad():
                     for i, v in enumerate(virtual)
                 ]
             )
+            for i, mask in dashboard.items():
+                views[i][:, mask] = fill
             views = views.round().clamp(0, 255)  # as uint8 images, like the nuScenes pipeline
             images = prepare_images(views, identity, image, resized=True)
             if wide_poses:  # the windshield camera's own capture pose

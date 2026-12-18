@@ -10,6 +10,7 @@ timestamp is theirs, and its pose is the ego pose at that time.
 """
 
 import csv
+import itertools
 import json
 import subprocess
 from dataclasses import dataclass
@@ -93,6 +94,63 @@ def load_logged_boxes(snippet: Path) -> dict[int, list[dict]]:
         box = {k: (v if k in ("track_id", "category") else float(v)) for k, v in row.items()}
         out.setdefault(int(row["keyframe"]), []).append(box)
     return out
+
+
+def still_bottom_rows(
+    frames: np.ndarray,
+    threshold: float = 8.0,
+    blur_px: int = 15,
+    smooth_cols: int = 41,
+    margin_px: int = 4,
+) -> np.ndarray:
+    """Goal: per image column, the first row of the still region at the bottom of the image:
+    the part of the car the camera sees (CAM_FRONT_WIDE: the dashboard, ~1/3 of the image).
+
+    Inputs: frames (N, H, W, 3) uint8 spread over a drive, so the road and scene change.
+    A pixel is still if its temporal std (mean over channels, box-blurred by blur_px) is below
+    threshold grey levels. The still run touching the bottom edge is the car; a sliding median
+    over smooth_cols columns stops single columns leaking up along still scenery. The blur
+    pulls the edge down by up to blur_px / 2 next to moving scene (and rounds off steps in the
+    edge over as many columns); margin_px moves it back up.
+    Output: (W,) int rows; H - margin_px where the column has no still bottom run."""
+    std = frames.astype(np.float32).std(0).mean(-1)
+    k = blur_px
+    padded = np.pad(std, k // 2, mode="edge").cumsum(0).cumsum(1)
+    padded = np.pad(padded, ((1, 0), (1, 0)))
+    blurred = (padded[k:, k:] - padded[:-k, k:] - padded[k:, :-k] + padded[:-k, :-k]) / k**2
+    still = blurred < threshold
+    run = np.cumprod(still[::-1], axis=0).sum(0)  # still rows counted up from the bottom edge
+    first = still.shape[0] - run
+    half = smooth_cols // 2
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.pad(first, half, mode="edge"), smooth_cols
+    )
+    return np.maximum(np.median(windows, axis=1).astype(int) - margin_px, 0)
+
+
+def dashboard_rows(
+    snippet: Path, camera: str, size: tuple[int, int], frames: int = 30, min_speed: float = 2.0
+) -> np.ndarray:
+    """Goal: still_bottom_rows of one camera's video, scaled to size (w, h), from `frames`
+    keyframes spread over the snippet. Only keyframes where the car moves faster than
+    min_speed m/s are used: while it waits at a light the road is still too, and would be
+    taken for dashboard."""
+    keyframes = load_keyframes(snippet)
+    moving = [
+        b
+        for a, b in itertools.pairwise(keyframes)
+        if np.linalg.norm(b.ego_to_world[:3, 3] - a.ego_to_world[:3, 3])
+        > min_speed * (b.timestamp_s - a.timestamp_s)
+    ]
+    if len(moving) < frames:
+        raise ValueError(f"{snippet.name}: {len(moving)} moving keyframes, {frames} needed")
+    chosen = [moving[i] for i in np.linspace(0, len(moving) - 1, frames).astype(int)]
+    reader = VideoReader(snippet / "video" / f"{camera}.mkv", size, scale=True)
+    try:
+        images = np.stack([reader.array(i) for i in sorted(k.frame_index[camera] for k in chosen)])
+    finally:
+        reader.close()
+    return still_bottom_rows(images)
 
 
 class VideoReader:
