@@ -3,8 +3,8 @@
 import pytest
 
 from bev_perception.base.config.loader import CONFIG_DIR, SECTIONS, load_config, read_yaml
-from bev_perception.base.config.pipeline import PipelineConfig
 from bev_perception.base.config.run import RunConfig
+from bev_perception.base.config.video import VideoConfig
 
 
 def test_each_section_comes_from_its_own_file():
@@ -16,24 +16,24 @@ def test_each_section_comes_from_its_own_file():
 
 
 def test_overrides_reach_any_section():
-    config = load_config(["pipeline.gpu_queue_size=1", "pipeline.stop_poll_s=1"])
-    assert config.pipeline.gpu_queue_size == 1
-    assert config.pipeline.stop_poll_s == 1.0 and isinstance(config.pipeline.stop_poll_s, float)
+    config = load_config(["video.fps=5", "video.bev_range_m=30"])
+    assert config.video.fps == 5
+    assert config.video.bev_range_m == 30.0 and isinstance(config.video.bev_range_m, float)
 
 
-@pytest.mark.parametrize(
-    "bad", ["pipeline.gpu_queue_sise=1", "pipeline=3", "pipeline.stop_poll_s=fast"]
-)
+@pytest.mark.parametrize("bad", ["video.fsp=5", "video=3", "video.bev_range_m=far"])
 def test_bad_overrides_fail(bad):
     with pytest.raises((KeyError, TypeError)):
         load_config([bad])
 
 
-@pytest.mark.parametrize("bad", [{"stop_poll_s": 0.0}, {"gpu_queue_size": 0}])
-def test_pipeline_config_rejects_bad_values(bad):
-    values = dict(stop_poll_s=0.1, frame_queue_size=4, gpu_queue_size=2)
+@pytest.mark.parametrize("bad", [{"score_threshold": 1.5}, {"fps": 0}, {"bev_range_m": 0.0}])
+def test_video_config_rejects_bad_values(bad):
+    values = dict(
+        score_threshold=0.25, ground_truth=True, fps=2, camera_width=640, bev_range_m=50.0
+    )
     with pytest.raises(ValueError):
-        PipelineConfig(**{**values, **bad})
+        VideoConfig(**{**values, **bad})
 
 
 def test_dataset_facts_follow_the_choice():

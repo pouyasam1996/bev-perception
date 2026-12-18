@@ -1,4 +1,4 @@
-"""Records passed between threads are read-only, so no thread changes data another reads."""
+"""Records are read-only, so no code changes data another part still reads."""
 
 import numpy as np
 

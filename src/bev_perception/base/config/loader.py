@@ -1,18 +1,17 @@
 """All settings of a run: YAML files -> one checked RunConfig (run.py).
 
   yamls/main.yaml             data       run.py (which dataset)
-  yamls/pipeline.yaml         pipeline   pipeline.py
   yamls/detector.yaml         detector   detector.py
   yamls/video.yaml            video      video.py
   yamls/datasets/<name>.yaml  dataset    dataset.py (facts, never tuned)
 
-Section name = YAML file name, so `cfg.pipeline.gpu_queue_size` is `gpu_queue_size:` in
-yamls/pipeline.yaml. Single values can be changed from the command line:
-    --set data.dataset=birmingham pipeline.gpu_queue_size=1
+Section name = YAML file name, so `cfg.video.fps` is `fps:` in yamls/video.yaml.
+Single values can be changed from the command line:
+    --set data.dataset=birmingham video.fps=5
 
 Everything is checked at the start of a run: an unknown key (a typo like `datset`), a missing
 key or a wrong type is an error, never silently ignored. An int where a float is expected is
-fine (`stop_poll_s: 1`).
+fine (`bev_range_m: 50`).
 
 Adding a setting: the field in its base/config/<section>.py AND the value in its YAML file.
 Adding a section: base/config/<name>.py, yamls/<name>.yaml, a field of RunConfig, and its name
@@ -31,7 +30,7 @@ from bev_perception.base.config.run import RunConfig
 # src/bev_perception/base/config/loader.py -> repository root
 CONFIG_DIR = Path(__file__).resolve().parents[4] / "yamls"
 # sections with their own file, yamls/<name>.yaml
-SECTIONS = ("pipeline", "detector", "video")
+SECTIONS = ("detector", "video")
 
 
 def load_config(overrides: list[str] | None = None) -> RunConfig:
@@ -61,7 +60,7 @@ def config_from_args(description: str | None = None) -> tuple[RunConfig, list[st
         nargs="+",
         default=[],
         metavar="KEY=VALUE",
-        help="override single settings, e.g. --set data.dataset=birmingham pipeline.gpu_queue_size=1",
+        help="override single settings, e.g. --set data.dataset=birmingham video.fps=5",
     )
     overrides = parser.parse_args().set
     return load_config(overrides), overrides

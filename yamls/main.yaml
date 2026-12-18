@@ -2,13 +2,12 @@
 # like the section, read into its dataclass in src/bev_perception/base/config/:
 #
 #   yamls/main.yaml               data       base/config/run.py  (this file)
-#   yamls/pipeline.yaml           pipeline   base/config/pipeline.py
 #   yamls/detector.yaml           detector   base/config/detector.py
 #   yamls/video.yaml              video      base/config/video.py
 #   yamls/datasets/<name>.yaml    dataset    base/config/dataset.py  (facts, never tuned)
 #
 # Change single values from the command line: --set section.key=value, e.g.
-#   --set data.dataset=birmingham pipeline.gpu_queue_size=1
+#   --set data.dataset=birmingham video.fps=5
 # Rule: a new setting goes into its YAML file AND its base/config/<section>.py.
 
 data:
