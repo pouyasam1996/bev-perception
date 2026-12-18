@@ -35,3 +35,23 @@ image:
 decode:
   max_boxes: 300
   post_center_range: [-61.2, -61.2, -10.0, 61.2, 61.2, 10.0]
+
+# The input rig the checkpoint expects, for vehicles whose cameras differ: each slot is a
+# virtual pinhole camera (geometry/virtual_camera.py) in network-input pixels (704x256), in
+# StreamPETR's camera order. Values: middle of the range over nuScenes v1.0-mini's 10 scenes
+# after the resize and crop (focal +-3 px, cy 58-80 px, yaw +-1 deg, pitch and roll within
+# +-1.4 deg), rounded; pitch and roll set to 0. CAM_BACK is wider (90 deg, as in nuScenes).
+virtual_cameras:
+  - {name: CAM_FRONT,       fx: 554, fy: 554, cx: 361, cy: 72, yaw_deg: 0.0,    pitch_deg: 0, roll_deg: 0}
+  - {name: CAM_FRONT_RIGHT, fx: 554, fy: 554, cx: 358, cy: 68, yaw_deg: -56.6,  pitch_deg: 0, roll_deg: 0}
+  - {name: CAM_FRONT_LEFT,  fx: 557, fy: 557, cx: 364, cy: 65, yaw_deg: 55.2,   pitch_deg: 0, roll_deg: 0}
+  - {name: CAM_BACK,        fx: 353, fy: 353, cx: 371, cy: 71, yaw_deg: 180.0,  pitch_deg: 0, roll_deg: 0}
+  - {name: CAM_BACK_LEFT,   fx: 553, fy: 553, cx: 357, cy: 71, yaw_deg: 108.6,  pitch_deg: 0, roll_deg: 0}
+  - {name: CAM_BACK_RIGHT,  fx: 552, fy: 552, cx: 359, cy: 72, yaw_deg: -111.4, pitch_deg: 0, roll_deg: 0}
+
+# The frame the network works in (nuScenes LIDAR_TOP, as mmdet3d uses it), placed on another
+# vehicle where it sits on the nuScenes car: T_ego<-reference of mini val scene-0103's car
+# (1.84 m up, x right / y forward, tilted 2.7 deg; the other mini car: 1.4 deg).
+reference_to_ego:
+  translation: [0.9858, 0.0, 1.8402]
+  rotation_wxyz: [0.70675, -0.01581, 0.01732, -0.70707]
