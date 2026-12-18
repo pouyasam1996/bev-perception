@@ -26,6 +26,7 @@ from torch.nn import functional as F
 from bev_perception.app.datasets.birmingham import (
     VideoReader,
     load_cameras,
+    load_frame_poses,
     load_keyframes,
     snippets,
 )
@@ -51,6 +52,9 @@ SOURCE = {
     "CAM_BACK_RIGHT": "CAM_RIGHT_FISHEYE",
 }
 FISHEYE_MAX_THETA_DEG = 98.0  # half of the 196 deg field of view
+WIDE = "CAM_FRONT_WIDE"
+WIDE_SIZE = (1280, 720)  # decoded size: 1 source px per virtual px, so the lookup does not alias
+WIDE_MAX_THETA_DEG = 85.0  # beyond its 120 deg image and calibrated range
 
 parser = argparse.ArgumentParser(
     description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -71,6 +75,13 @@ parser.add_argument(
     help="memories used in turn: keyframe n uses memory n %% streams, so each memory sees "
     "frames streams x ~0.1 s apart (5: ~0.5 s, the training rate) while every keyframe is run",
 )
+parser.add_argument(
+    "--front",
+    choices=["fisheye", "wide"],
+    default="fisheye",
+    help="source of CAM_FRONT: the bumper fisheye (0.79 m high) or the windshield camera "
+    "(1.38 m, nearer nuScenes' 1.5 m; ~30 ms off the fisheyes, compensated with its own pose)",
+)
 parser.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE", help="override settings")
 args = parser.parse_args()
 
@@ -87,6 +98,9 @@ classes = config.detector.architecture.classes
 reference_to_ego = pose(
     config.detector.reference_to_ego.rotation_wxyz, config.detector.reference_to_ego.translation
 )
+if args.front == "wide":
+    SOURCE["CAM_FRONT"] = WIDE
+    cameras[WIDE] = cameras[WIDE].resized(*WIDE_SIZE)
 sources = sorted(set(SOURCE.values()))
 virtual, grids = [], []
 for slot in config.detector.virtual_cameras:
@@ -95,22 +109,35 @@ for slot in config.detector.virtual_cameras:
     v = virtual_camera(
         slot.name, k, image.width, image.height, rotation, cameras[SOURCE[slot.name]]
     )
-    grid, valid = remap_grid(v, cameras[v.source], FISHEYE_MAX_THETA_DEG)
+    max_theta = WIDE_MAX_THETA_DEG if v.source == WIDE else FISHEYE_MAX_THETA_DEG
+    grid, valid = remap_grid(v, cameras[v.source], max_theta)
     if not valid.all():
         raise ValueError(f"{slot.name}: {1 - valid.mean():.1%} of the view is outside {v.source}")
     virtual.append(v)
     grids.append(grid)
 grid = torch.from_numpy(np.stack(grids)).to(device)  # (6, H, W, 2)
-source_index = torch.tensor([sources.index(v.source) for v in virtual], device=device)
 identity = ResizeCrop(1.0, (image.width, image.height), (0, 0, image.width, image.height))
 reference_from_ego = np.linalg.inv(reference_to_ego)
-_, image_to_ref, focal = camera_inputs(
-    np.stack([v.k for v in virtual]),
-    np.stack([reference_from_ego @ v.camera_to_ego for v in virtual]),
-    identity,
-)
-image_to_ref = torch.from_numpy(image_to_ref.astype(np.float32))[None].to(device)
-focal = torch.from_numpy(focal.astype(np.float32))[None].to(device)
+
+
+def network_cameras(ego_now_from_ego_at_capture: dict[str, np.ndarray]):
+    """The head's camera inputs. A camera not captured at the keyframe time is placed by the
+    ego motion between its capture and the keyframe (T_ego(t0)<-ego(t_capture)); the virtual
+    camera moves with its source, so its lookup grid stays valid."""
+    poses = [
+        reference_from_ego @ ego_now_from_ego_at_capture.get(v.source, np.eye(4)) @ v.camera_to_ego
+        for v in virtual
+    ]
+    _, image_to_ref, focal = camera_inputs(
+        np.stack([v.k for v in virtual]), np.stack(poses), identity
+    )
+    return (
+        torch.from_numpy(image_to_ref.astype(np.float32))[None].to(device),
+        torch.from_numpy(focal.astype(np.float32))[None].to(device),
+    )
+
+
+image_to_ref, focal = network_cameras({})
 
 model = StreamPETR(config.detector).eval()
 load_checkpoint(model, data_root() / config.detector.checkpoint)
@@ -124,23 +151,41 @@ with torch.no_grad():
         start, stop = (int(x) if x else None for x in args.keyframes.split(":"))
         keyframes = load_keyframes(snippet)[start:stop][:: args.every]
         readers = {
-            s: VideoReader(snippet / "video" / f"{s}.mkv", (cameras[s].width, cameras[s].height))
+            s: VideoReader(
+                snippet / "video" / f"{s}.mkv",
+                (cameras[s].width, cameras[s].height),
+                scale=s == WIDE,
+            )
             for s in sources
         }
+        wide_poses = load_frame_poses(snippet, WIDE) if WIDE in sources else {}
         out_dir = run_folder / snippet.name
         out_dir.mkdir()
         decode_s, network_s, written = [], [], []
         previous, memories = {}, {}  # per stream: (time, reference_to_world), memory
         for n, kf in enumerate(keyframes):
             start = time.perf_counter()
-            frames = [torch.from_numpy(readers[s].array(kf.frame_index[s]).copy()) for s in sources]
+            frames = {
+                s: torch.from_numpy(readers[s].array(kf.frame_index[s]).copy()) for s in sources
+            }
             decode_s.append(time.perf_counter() - start)
 
             start = time.perf_counter()
-            raw = torch.stack(frames).to(device).permute(0, 3, 1, 2).float()  # (4, 3, H, W)
-            views = F.grid_sample(raw[source_index], grid, mode="bilinear", align_corners=False)
+            raw = {s: f.to(device).permute(2, 0, 1)[None].float() for s, f in frames.items()}
+            views = torch.cat(
+                [
+                    F.grid_sample(
+                        raw[v.source], grid[i : i + 1], mode="bilinear", align_corners=False
+                    )
+                    for i, v in enumerate(virtual)
+                ]
+            )
             views = views.round().clamp(0, 255)  # as uint8 images, like the nuScenes pipeline
             images = prepare_images(views, identity, image, resized=True)
+            if wide_poses:  # the windshield camera's own capture pose
+                _, wide_ego_to_world = wide_poses[kf.frame_index[WIDE]]
+                motion = np.linalg.inv(kf.ego_to_world) @ wide_ego_to_world
+                image_to_ref, focal = network_cameras({WIDE: motion})
             reference_to_world = kf.ego_to_world @ reference_to_ego
             stream = n % args.streams
             if stream not in previous or args.no_memory:
