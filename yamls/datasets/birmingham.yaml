@@ -1,0 +1,8 @@
+# Facts about the dataset, not tuning values. The vehicle's 3 snippets of 60 s (Birmingham, MI):
+# 4 fisheyes (196 deg, 1920x1536, 15 fps, captured together) + 1 front wide (120 deg, 4K,
+# ~28 fps), all Kannala-Brandt; RTK ego pose; the vehicle's own detections at ~10 Hz keyframes.
+# Held out: never trained or tuned on, never committed, deleted after review.
+name: birmingham
+loader: birmingham        # app/datasets/birmingham.py
+path: birmingham/driving_snippets_package   # relative to BEV_DATA_ROOT
+held_out: true
