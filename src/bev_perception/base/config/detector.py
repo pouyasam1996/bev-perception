@@ -69,9 +69,18 @@ class VirtualCameraConfig:
 
 
 @dataclass
+class ReferenceFrameConfig:
+    """Where the network's reference frame sits on a vehicle: T_ego<-reference."""
+
+    translation: list[float]  # m
+    rotation_wxyz: list[float]  # unit quaternion
+
+
+@dataclass
 class DetectorConfig:
     checkpoint: str  # relative to BEV_DATA_ROOT
     architecture: ArchitectureConfig
     image: ImageConfig
     decode: DecodeConfig
     virtual_cameras: list[VirtualCameraConfig]  # in the checkpoint's camera order
+    reference_to_ego: ReferenceFrameConfig

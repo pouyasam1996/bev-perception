@@ -38,6 +38,22 @@ run folder, score it, and make its videos (`video/<scene>.mp4` inside the run fo
 The videos show the six cameras with 3D boxes next to a top view: detections coloured by
 class group, labelled boxes in green. Settings: `yamls/video.yaml`.
 
+## Run on the vehicle's snippets
+
+Needs the snippet package in `<BEV_DATA_ROOT>/birmingham/driving_snippets_package` (held out:
+never committed, deleted after review) and `ffmpeg`.
+
+```bash
+uv run python scripts/run_snippet.py
+RUN=$(ls -d outputs/birmingham/* | tail -1)
+uv run python scripts/compare_logged.py $RUN
+uv run python scripts/view_snippet.py data/birmingham/driving_snippets_package/<snippet> --detections $RUN/<snippet>/detections.csv
+```
+
+In order: detect on every keyframe of the three snippets (the fisheyes resampled into six
+nuScenes-like virtual cameras, `geometry/virtual_camera.py`), compare with the vehicle's logged
+detections (`agreement.yaml`), and draw both on the five cameras (`detections.mp4`).
+
 ## Layout
 
 ```

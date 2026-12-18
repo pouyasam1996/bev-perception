@@ -48,3 +48,10 @@ virtual_cameras:
   - {name: CAM_BACK,        fx: 353, fy: 353, cx: 371, cy: 71, yaw_deg: 180.0,  pitch_deg: 0, roll_deg: 0}
   - {name: CAM_BACK_LEFT,   fx: 553, fy: 553, cx: 357, cy: 71, yaw_deg: 108.6,  pitch_deg: 0, roll_deg: 0}
   - {name: CAM_BACK_RIGHT,  fx: 552, fy: 552, cx: 359, cy: 72, yaw_deg: -111.4, pitch_deg: 0, roll_deg: 0}
+
+# The frame the network works in (nuScenes LIDAR_TOP, as mmdet3d uses it), placed on another
+# vehicle where it sits on the nuScenes car: T_ego<-reference of mini val scene-0103's car
+# (1.84 m up, x right / y forward, tilted 2.7 deg; the other mini car: 1.4 deg).
+reference_to_ego:
+  translation: [0.9858, 0.0, 1.8402]
+  rotation_wxyz: [0.70675, -0.01581, 0.01732, -0.70707]
