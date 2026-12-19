@@ -1,127 +1,110 @@
 # bev-perception
 
-Camera-only 3D detection in the ego bird's-eye view: StreamPETR (ResNet-50, nuScenes weights)
-ported to plain PyTorch, checked against the official code, adapted to a test vehicle with
-four fisheye cameras and a windshield camera, and evaluated on its held-out snippets against
-the vehicle's own logged detections, treated as a noisy reference rather than ground truth.
+Finds the cars, pedestrians and cyclists around a vehicle in 3D, from its cameras only, and
+reports them as boxes in a top-down (bird's-eye) view around the car: position, size,
+heading and speed.
+
+It runs a public model trained on the nuScenes dataset on a different test vehicle, with
+different cameras, and checks how well it does against that vehicle's own logged detections.
+
+The full write-up is in [docs/report.md](docs/report.md) ([PDF](docs/report.pdf), 2 pages).
+
+## The model and how it works
+
+The model is **StreamPETR** (ResNet-50 backbone), with its published nuScenes weights. It is
+not retrained.
+
+1. **Images in.** Six camera images, one for each direction around the car.
+2. **Features.** A standard image network (ResNet-50) turns each image into a feature map.
+3. **3D position from the cameras.** Each camera's calibration tells the model which 3D
+   direction every pixel looks along. The model adds this to the features, so it knows
+   where in 3D each part of each image points.
+4. **Object queries.** A few hundred learned "queries" each look over all six cameras at
+   once (attention) and each one turns into a 3D box with a class and a score.
+5. **Memory over time.** The best queries from the last frame are moved by how far the car
+   has driven, using GPS, and are reused in the next frame. This keeps objects steady and
+   gives their speed.
+
+**Making it work on the test vehicle.** The test car has four very wide fisheye cameras and
+a windshield camera, while nuScenes has six normal cameras. Each frame, the fisheye and
+windshield images are reshaped into six "virtual" normal cameras that look like the ones the
+model was trained on. The model then runs unchanged.
+
+We rewrote the model in plain PyTorch, so it runs on a Mac GPU as well as on NVIDIA GPUs. It
+gives the same outputs as the original code.
 
 ## Results
 
-**The port equals the official model.** Stage-by-stage against the official code on a fixed
-4-frame input, the largest differences are 2e-4 on the class logits and 4e-3 m on the decoded
-boxes, on CPU and on the Apple GPU. On nuScenes v1.0-mini val (81 keyframes) both score
-**mAP 0.4473, NDS 0.4837** with the official evaluator ([docs/findings.md](docs/findings.md)).
+- **Same accuracy as the original.** On nuScenes mini, our version and the official code
+  both score mAP 0.447, NDS 0.484.
+- **On the test vehicle** (3 clips of 60 s, compared with the car's own logged detections,
+  which are not perfect either):
+  - within 30 m we also find 74–83 % of the cars the log has; at 30–50 m only 23 %;
+  - within 10 m, 97 % of the cars we find are also in the log;
+  - distance errors are about 0.5 m near the car and about 1.3 m at 30–50 m.
+- **Main weaknesses:** we may miss pedestrians very close to the car (not yet checked on
+  the video), we see false "construction vehicles" on hedges and walls, and distance gets
+  worse with range.
+- **Speed:** about 190 ms per frame (about 5 frames per second) on an Apple M3 laptop.
 
-**The adaptation path is lossless on nuScenes.** The same virtual-camera resampling used on the
-vehicle, run on nuScenes with an identity lookup, gives the port's own score (mAP 0.4432). The
-six nominal level camera slots that the vehicle gets cost 0.001 mAP / 0.005 NDS.
+Not done yet: the stability-over-time measurements, hand-checking a sample of
+disagreements, a gallery of failure images, and export to ONNX/TensorRT.
 
-**Birmingham, 3 snippets x 60 s (1796 keyframes), against the logged detections.** Our boxes
-with score >= 0.4 within 50 m are matched to logged ones by BEV centre distance (2 m):
+## Install
 
-| class | range | logged | ours | logged boxes we also find | our boxes the log also has |
-| --- | --- | ---: | ---: | ---: | ---: |
-| vehicle | 0-10 m | 2828 | 2039 | 0.74 | 0.97 |
-| vehicle | 10-20 m | 3247 | 5021 | 0.83 | 0.56 |
-| vehicle | 20-30 m | 1295 | 3831 | 0.78 | 0.28 |
-| vehicle | 30-50 m | 1978 | 3700 | 0.23 | 0.11 |
-| pedestrian | all | 822 | 1496 | 0.39 | 0.22 |
-| cyclist | all | 0 | 2 | - | - |
-
-On matched vehicles (4 m): range error ours - logged has median +0.48 m at 0-10 m and -1.29 m
-at 30-50 m. Our boxes are 10-13 % larger. The median heading difference is 3.4 deg, and 8.8 %
-of headings are flipped (> 150 deg). The two systems' speeds have the same median. The low
-"also has" shares at range are not
-all our false positives: the log misses most parked cars (checked on the video). The log has
-no cyclist within 50 m, so cyclists cannot be evaluated.
-
-**Latency** (Apple M3, MPS, fp32): about 167 ms per six-view frame for upload, resampling,
-network and decode to the CPU (p95 167-175 ms per snippet), plus 25 ms of video decode.
-
-## Run
-
-Setup: `uv sync` (pinned in `uv.lock`), `cp .env.example .env` (`BEV_DATA_ROOT`,
-`BEV_OUTPUT_ROOT`, `BEV_DEVICE`), `ffmpeg` on the path. Data goes under `BEV_DATA_ROOT`; nothing
-under `data/` and no video, log or output is ever committed (`.gitignore`).
-
-**The vehicle's snippets: inference and evaluation in one command.** Needs the snippet package in
-`<BEV_DATA_ROOT>/birmingham/driving_snippets_package` and the checkpoint named in
-`yamls/detector.yaml`.
+You need Python 3.11, [uv](https://docs.astral.sh/uv/) and `ffmpeg` on your path.
 
 ```bash
-uv run python scripts/run_snippet.py                       # all 3 snippets, ~6 min on an M3
+git clone <this repo> && cd bev-perception
+uv sync                    # installs the exact pinned packages from uv.lock
+cp .env.example .env       # data folder, output folder, and device (cuda, mps or cpu)
+```
+
+Download the model weights,
+[stream_petr_r50_flash_704_bs2_seq_428q_nui_60e.pth](https://github.com/exiawsh/storage/releases/download/v1.0/stream_petr_r50_flash_704_bs2_seq_428q_nui_60e.pth),
+into `data/checkpoints/`.
+
+Put the test vehicle's clips in `data/birmingham/driving_snippets_package/`. They are never
+committed and are used only for testing, never for training.
+
+## Use
+
+**Run detection and evaluation on all the clips with one command** (about 6 minutes on an
+M3 laptop):
+
+```bash
+uv run python scripts/run_snippet.py
+```
+
+Or only a short part of one clip:
+
+```bash
 uv run python scripts/run_snippet.py --snippets snippet_03_20261030T190246Z --keyframes 200:300
 ```
 
-It writes a run folder `outputs/birmingham/<date-time>/` holding `<snippet>/detections.csv`
-(ego frame), `summary.yaml` (timings), `agreement.yaml` (the comparison above) and the
-settings used. To inspect a run:
+The results go to `outputs/birmingham/<date-time>/`: the detected boxes for each clip
+(`detections.csv`), the comparison with the log (`agreement.yaml`), and the timings
+(`summary.yaml`).
+
+**Look at the results.** This draws our boxes and the logged ones on the cameras, next to a
+top-down view:
 
 ```bash
 RUN=$(ls -d outputs/birmingham/* | tail -1)
-SNIPPET=data/birmingham/driving_snippets_package/snippet_03_20261030T190246Z
-uv run python scripts/view_snippet.py $SNIPPET --detections $RUN/$(basename $SNIPPET)/detections.csv
-uv run python scripts/ground_view.py $SNIPPET 200 --detections $RUN/$(basename $SNIPPET)/detections.csv
-uv run python scripts/compare_logged.py $RUN --score 0.3      # compare again at another cut
+CLIP=data/birmingham/driving_snippets_package/snippet_03_20261030T190246Z
+uv run python scripts/view_snippet.py $CLIP --detections $RUN/$(basename $CLIP)/detections.csv
 ```
 
-`view_snippet.py` draws ours and the logged boxes on the five cameras next to a top view.
-`ground_view.py` builds a top view of the ground from the calibration alone: lane lines must
-run straight across the camera seams, and boxes must sit on their tyres.
-
-**nuScenes v1.0-mini: the reproduction.** Needs nuScenes in `<BEV_DATA_ROOT>/nuscenes`.
-Scoring needs the official code, built once with `bash scripts/reference/setup_reference.sh`
-(CPU, in `.venv-reference`).
+**Run the tests:**
 
 ```bash
-uv run python scripts/run_nuscenes.py --set detector.image.resize=pil   # exact official inputs
-RUN=$(ls -d outputs/nuscenes_mini/* | tail -1)
-.venv-reference/bin/python scripts/reference/evaluate_nuscenes.py $RUN/results_nusc.json
-uv run python scripts/run_nuscenes_virtual.py --slots config            # the vehicle's path
-uv run python scripts/make_video.py $RUN                                # boxes on the cameras
-uv run python scripts/compare_reference.py     # port vs official, stage by stage
+uv run pytest -q
 ```
 
-`compare_reference.py` needs the reference dump from `scripts/reference/dump_reference.py`.
+## More detail
 
-Tests and lint (also run in CI and before each commit after `uv run pre-commit install`):
-
-```bash
-uv run pytest -q && uv run ruff check . && uv run ruff format --check .
-```
-
-## Layout
-
-```
-src/bev_perception/
-  base/        settings (one dataclass per YAML file, checked at start), env, device, run folders
-  geometry/    Kannala-Brandt fisheye cameras; virtual pinhole cameras resampled from them
-  detection/   GPU image preprocessing; streampetr/ (the port, checkpoint loading, Stream:
-               the memory carried from frame to frame)
-  app/         datasets/ (nuScenes, the vehicle's snippets), eval/ (ego-frame rows, matching,
-               comparison with the log, nuScenes format), viz/ (videos)
-scripts/       run_snippet.py, compare_logged.py, view_snippet.py, ground_view.py,
-               run_nuscenes.py, run_nuscenes_virtual.py, make_video.py, compare_reference.py,
-               reference/ (the official code, built as a CPU reference; never imported)
-yamls/         detector.yaml, video.yaml, main.yaml, datasets/<name>.yaml (facts)
-docs/          design.md (model choice, frames and time), findings.md (what was measured)
-```
-
-Imports go one way: `base` <- `geometry` <- `detection` <- `app`. Every tunable value is in
-`yamls/`; change one with `--set section.key=value` (an unknown key or a wrong type stops the
-run). `.env` holds only paths and the device.
-
-## Not covered yet
-
-From the brief: the temporal stability metrics (track flicker, jitter of static objects in
-the world frame), the hand-labelled sample of disagreements (who was right), the failure
-gallery, ONNX/TensorRT export with a numerical check, and the 2-page report. The run is one
-loop on the main thread. Decode, GPU work and writing do not overlap, so the latency above is
-the sum of the stages.
-
-## Rules for this repository
-
-- The vehicle's snippets are held-out validation only: never trained or tuned on, never
-  committed, deleted after the interview process.
-- Work stays on the GPU from upload to decoded boxes. Geometry is float64 on the CPU and goes
-  to the GPU as float32 once per frame.
+- [docs/report.md](docs/report.md): the 2-page report, with results, failures and next steps.
+- [docs/design.md](docs/design.md): why this model, coordinate frames, timing, the GPU path.
+- [docs/findings.md](docs/findings.md): every measurement, including the nuScenes
+  reproduction and how to rerun it.
+- All settings are in `yamls/`. Change one for a single run with `--set section.key=value`.
